@@ -12,10 +12,13 @@ include_directories(
 )
 
 find_package(OpenCV REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
 
-add_executable(demo src/main.cpp src/yolo.cpp)
+add_executable(demo src/main.cpp src/detect/yolo.cpp src/stream/streamer.cpp)
 target_link_libraries(demo
     ${OpenCV_LIBS}
+    PkgConfig::FFMPEG
     ${RKNN_DIR}/lib/librknnrt.so
     ${RKNN_DIR}/lib/librga.so
 )

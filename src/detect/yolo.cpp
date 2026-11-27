@@ -1,7 +1,13 @@
 #include <cmath>
-#include "inner/yolo.h"
+#include <cstring>
+#include "im2d.h"
+#include "inner/detect/yolo.h"
 
 Yolo::~Yolo() {
+    if (input_mem_) {
+        rknn_destroy_mem(ctx_, input_mem_);
+        input_mem_ = nullptr;
+    }
     if (ctx_) {
         rknn_destroy(ctx_);
         ctx_ = 0;
@@ -37,15 +43,15 @@ int Yolo::init(){
     }
     printf("Input number: %d, Output number: %d\n", input_output_num.n_input, input_output_num.n_output);
     /* 查询输入张量属性 */
-    rknn_tensor_attr input_tensor_attr = {};
-    ret = rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &input_tensor_attr, sizeof(input_tensor_attr));
+    input_attr_ = {};
+    ret = rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &input_attr_, sizeof(input_attr_));
     if (ret != RKNN_SUCC) {
         printf("Failed to query input tensor attribute: %d\n", ret);
         return -1;
     }
     /* dims = [n, h, w, c]（NHWC） */
-    input_h_ = input_tensor_attr.dims[1];
-    input_w_ = input_tensor_attr.dims[2];
+    input_h_ = input_attr_.dims[1];
+    input_w_ = input_attr_.dims[2];
     /* 查询输出张量属性 */
     n_output_ = input_output_num.n_output;
     output_tensor_attrs_.resize(n_output_);
@@ -57,30 +63,51 @@ int Yolo::init(){
             return -1;
         }
     }
+
+    /* 零拷贝输入：分配输入张量内存并绑定，预处理结果由 RGA 直写，CPU 不再逐帧拷入 */
+    uint32_t mem_size = input_attr_.size_with_stride ? input_attr_.size_with_stride : input_attr_.size;
+    input_mem_ = rknn_create_mem(ctx_, mem_size);
+    if (!input_mem_) {
+        printf("Failed to create input mem\n");
+        return -1;
+    }
+    /* pass_through=0：缓冲内容按 type/fmt 由驱动转换进模型（与原 inputs_set 语义一致）；
+       h_stride 声明我方缓冲行数为 input_h_（紧凑排列） */
+    input_attr_.pass_through = 0;
+    input_attr_.type = RKNN_TENSOR_UINT8;
+    input_attr_.fmt = RKNN_TENSOR_NHWC;
+    input_attr_.h_stride = input_h_;
+    ret = rknn_set_io_mem(ctx_, input_mem_, &input_attr_);
+    if (ret != RKNN_SUCC) {
+        printf("Failed to set io mem: %d\n", ret);
+        return -1;
+    }
+    use_rga_ = true;
+    printf("Input zero-copy ready: %dx%d, w_stride=%u, size_with_stride=%u\n",
+           input_w_, input_h_, input_attr_.w_stride, input_attr_.size_with_stride);
     return 0;
 }
 
 
 int Yolo::infer(const cv::Mat& image, std::vector<Detection>& detections){
     detections.clear();
-    /* 预处理图像 */
-    cv::Mat preprocess_image;
+    /* Letterbox 参数（供预处理与后处理坐标还原共用） */
     float scale;
-    int pad_h, pad_w;
-    preprocess(image, preprocess_image, scale, pad_h, pad_w);
-    /* 设置输入 */
-    rknn_input input = {};
-    input.type = RKNN_TENSOR_UINT8;
-    input.fmt = RKNN_TENSOR_NHWC;   // cv::Mat 是 HWC 排布
-    input.size = preprocess_image.total() * preprocess_image.elemSize();
-    input.buf = preprocess_image.data;
-    int ret = rknn_inputs_set(ctx_, 1, &input);
-    if (ret != RKNN_SUCC) {
-        printf("Failed to set input: %d\n", ret);
-        return -1;
+    int pad_h, pad_w, new_w, new_h;
+    letterbox_params(image, scale, pad_h, pad_w, new_w, new_h);
+    /* 预处理：RGA 一次硬件调用完成缩放 + BGR→RGB + letterbox 放置，直写输入内存。
+       RGA 异常（格式不支持等）则永久降级 CPU 路径 */
+    if (use_rga_ && preprocess_rga(image, new_w, new_h, pad_w, pad_h) != 0) {
+        printf("RGA preprocess failed, fallback to CPU\n");
+        use_rga_ = false;
     }
-    /* 执行推理 */
-    ret = rknn_run(ctx_, nullptr);
+    if (!use_rga_) {
+        cv::Mat preprocess_image;
+        preprocess_cpu(image, preprocess_image, new_w, new_h, pad_w, pad_h);
+        write_input_mem(preprocess_image);
+    }
+    /* 执行推理（输入已通过 set_io_mem 绑定，无需 inputs_set） */
+    int ret = rknn_run(ctx_, nullptr);
     if (ret != RKNN_SUCC) {
         printf("Failed to run inference: %d\n", ret);
         return -1;
@@ -103,23 +130,68 @@ int Yolo::infer(const cv::Mat& image, std::vector<Detection>& detections){
 }
 
 
-void Yolo::preprocess(const cv::Mat& bgr_image, cv::Mat& preprocess_image, float& scale, int& pad_h, int& pad_w){
-    /* Letterbox：等比缩放 + 灰边(114)填充到 input_w_ x input_h_ */
-    scale = std::min(input_w_ / (float)bgr_image.cols, input_h_ / (float)bgr_image.rows);
-    int new_w = cvRound(bgr_image.cols * scale);
-    int new_h = cvRound(bgr_image.rows * scale);
+/* Letterbox：等比缩放尺寸与居中 padding，公式与旧版一致（后处理还原坐标依赖） */
+void Yolo::letterbox_params(const cv::Mat& bgr, float& scale, int& pad_h, int& pad_w, int& new_w, int& new_h){
+    scale = std::min(input_w_ / (float)bgr.cols, input_h_ / (float)bgr.rows);
+    new_w = cvRound(bgr.cols * scale);
+    new_h = cvRound(bgr.rows * scale);
     pad_w = (input_w_ - new_w) / 2;
     pad_h = (input_h_ - new_h) / 2;
+}
 
+
+/* CPU 兜底：resize + 灰边(114) + BGR→RGB（即原 preprocess 路径） */
+void Yolo::preprocess_cpu(const cv::Mat& bgr, cv::Mat& out, int new_w, int new_h, int pad_w, int pad_h){
     cv::Mat resized;
-    cv::resize(bgr_image, resized, cv::Size(new_w, new_h));
-    cv::copyMakeBorder(resized, preprocess_image,
+    cv::resize(bgr, resized, cv::Size(new_w, new_h));
+    cv::copyMakeBorder(resized, out,
                        pad_h, input_h_ - new_h - pad_h,
                        pad_w, input_w_ - new_w - pad_w,
                        cv::BORDER_CONSTANT, cv::Scalar(114, 114, 114));
+    cv::cvtColor(out, out, cv::COLOR_BGR2RGB);
+}
 
-    /* BGR → RGB（归一化/CHW/打包 rknn_input 不需要：infer 里 UINT8+NHWC 交给驱动） */
-    cv::cvtColor(preprocess_image, preprocess_image, cv::COLOR_BGR2RGB);
+
+/* RGA 预处理：improcess 一次完成 缩放 + BGR→RGB + 放置到输入内存 (pad_w, pad_h) 处，
+   灰边区域由初始化时的 memset(114) 保留；letterbox 参数变化时重填灰边。
+   源是普通堆内存（wrapbuffer_virtualaddr），目标是 dma-buf（wrapbuffer_fd）。 */
+int Yolo::preprocess_rga(const cv::Mat& bgr, int new_w, int new_h, int pad_w, int pad_h){
+    if (new_w != lb_new_w_ || new_h != lb_new_h_ || pad_w != lb_pad_w_ || pad_h != lb_pad_h_) {
+        memset(input_mem_->virt_addr, 114, input_mem_->size);   // RGB(114,114,114)：三通道同值，memset 即可
+        rknn_mem_sync(ctx_, input_mem_, RKNN_MEMORY_SYNC_TO_DEVICE);
+        lb_new_w_ = new_w; lb_new_h_ = new_h; lb_pad_w_ = pad_w; lb_pad_h_ = pad_h;
+    }
+    int wstride = input_attr_.w_stride ? (int)input_attr_.w_stride : input_w_;
+    rga_buffer_t src = wrapbuffer_virtualaddr((void*)bgr.data, bgr.cols, bgr.rows, RK_FORMAT_BGR_888,
+                                              (int)(bgr.step / 3), bgr.rows);
+    rga_buffer_t dst = wrapbuffer_fd(input_mem_->fd, input_w_, input_h_, RK_FORMAT_RGB_888,
+                                     wstride, input_h_);
+    rga_buffer_t pat;
+    memset(&pat, 0, sizeof(pat));
+    im_rect srect = {0, 0, bgr.cols, bgr.rows};
+    im_rect drect = {pad_w, pad_h, new_w, new_h};
+    im_rect prect = {0, 0, 0, 0};
+    IM_STATUS st = improcess(src, dst, pat, srect, drect, prect, IM_SYNC);
+    if (st != IM_STATUS_SUCCESS) {
+        printf("improcess failed: %d\n", (int)st);
+        return -1;
+    }
+    return 0;
+}
+
+
+/* CPU 兜底结果写入零拷贝输入内存（w_stride 有填充时逐行拷） */
+void Yolo::write_input_mem(const cv::Mat& rgb){
+    int wstride = input_attr_.w_stride ? (int)input_attr_.w_stride : input_w_;
+    uint8_t* dst = (uint8_t*)input_mem_->virt_addr;
+    size_t row_bytes = (size_t)input_w_ * 3;
+    if (wstride == input_w_ && rgb.isContinuous()) {
+        memcpy(dst, rgb.data, row_bytes * input_h_);
+    } else {
+        for (int y = 0; y < input_h_; ++y)
+            memcpy(dst + (size_t)y * wstride * 3, rgb.data + (size_t)y * row_bytes, row_bytes);
+    }
+    rknn_mem_sync(ctx_, input_mem_, RKNN_MEMORY_SYNC_TO_DEVICE);
 }
 
 
